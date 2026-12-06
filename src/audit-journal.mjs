@@ -1,0 +1,53 @@
+import { open } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { isAbsolute } from 'node:path';
+const phases=new Set(['attempted','permitted','denied','transport_error','tool_error','completed']);
+const tools=new Set(['unknown','omjb_status','omjb_list_runs','omjb_run_summary','omjb_pending_reviews','omjb_compare_runs']);
+const digest=s=>createHash('sha256').update(s).digest('hex');
+const genesis='0'.repeat(64);
+function clean(e){
+  if(!e || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(e.id)||!tools.has(e.tool)||!phases.has(e.phase)||typeof e.at!=='string'||!Number.isFinite(Date.parse(e.at))||new Date(e.at).toISOString()!==e.at) throw new Error('Invalid audit event');
+  return {id:e.id,tool:e.tool,phase:e.phase,at:e.at};
+}
+export function verifyJournal(raw){
+  let previous=genesis, count=0;
+  if(raw && !raw.endsWith('\n')) throw new Error('Incomplete audit journal');
+  for(const line of raw.split('\n').slice(0,-1)){
+    const r=JSON.parse(line);
+    const body={sequence:++count,previous,event:clean(r.event)};
+    const hash=digest(JSON.stringify(body));
+    if(line!==JSON.stringify({...body,hash})) throw new Error('Audit integrity failure');
+    previous=hash;
+  }
+  return {count,previous};
+}
+// Single trusted writer, private operator-owned directory. No external checkpoint yet.
+export async function openAuditJournal(path){
+  if(!isAbsolute(path)) throw new Error('Absolute audit path required');
+  const file=await open(path,constants.O_CREAT|constants.O_RDWR|constants.O_APPEND|(constants.O_NOFOLLOW||0),0o600);
+  let state;
+  try {
+    const stat=await file.stat();
+    if(!stat.isFile() || (process.platform!=='win32' && (stat.mode&0o077))) throw new Error('Private audit file required');
+    state=verifyJournal(await file.readFile('utf8'));
+  } catch(e){await file.close();throw e;}
+  let queue=Promise.resolve(), closed=false, failed=false;
+  return Object.freeze({
+    append(event){
+      if(closed) return Promise.reject(new Error('Audit closed'));
+      const safe=clean(event);
+      const work=queue.then(async()=>{
+        if(failed) throw new Error('Audit writer failed');
+        const body={sequence:state.count+1,previous:state.previous,event:safe};
+        const hash=digest(JSON.stringify(body));
+        try{await file.appendFile(JSON.stringify({...body,hash})+'\n','utf8');await file.sync();}
+        catch(e){failed=true;throw e;}
+        state={count:body.sequence,previous:hash};
+      });
+      queue=work.catch(()=>{});
+      return work;
+    },
+    async close(){if(!closed){closed=true;await queue;await file.close();}}
+  });
+}
