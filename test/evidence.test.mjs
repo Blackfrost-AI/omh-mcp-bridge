@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
+import { connectAuthorizedEvidence } from '../src/authorized-evidence.mjs';
 import { connectEvidence } from '../src/evidence-client.mjs';
 
 test('real MCP stdio, five tools, argument rejection, restart and immutable evidence', async () => {
@@ -38,6 +39,16 @@ with sqlite3.connect(sys.argv[1]) as c:
         await assert.rejects(bridge.call('unknown',{}),/Forbidden/);
       } finally {await bridge.close();}
     }
+    const events=[];
+    const authorized=await connectAuthorizedEvidence(options,{authorize:({tool})=>tool==='omjb_status',audit:e=>events.push(e)});
+    try {
+      await assert.rejects(authorized.call('omjb_list_runs',{}),/denied/);
+      assert.equal((await authorized.call('omjb_status',{})).isError,false);
+      assert.deepEqual(events.map(e=>e.phase),['attempted','denied','attempted','permitted','completed']);
+      assert.ok(events.every(e=>!Object.hasOwn(e,'arguments')));
+    } finally {await authorized.close();}
+    await assert.rejects(authorized.call('omjb_status'),/closed/);
+    await assert.rejects(connectAuthorizedEvidence(options),/required/);
     assert.deepEqual(await readFile(database),before);
     assert.equal(execFileSync(python,['-c','import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])',database],{encoding:'utf8'}).trim(),'ok');
   } finally {await rm(dir,{recursive:true,force:true});}
