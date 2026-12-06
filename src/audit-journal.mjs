@@ -1,7 +1,7 @@
-import { open } from 'node:fs/promises';
+import { open, realpath, unlink } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, dirname, basename, join } from 'node:path';
 const phases=new Set(['attempted','permitted','denied','transport_error','tool_error','completed']);
 const tools=new Set(['unknown','omjb_status','omjb_list_runs','omjb_run_summary','omjb_pending_reviews','omjb_compare_runs']);
 const digest=s=>createHash('sha256').update(s).digest('hex');
@@ -25,13 +25,23 @@ export function verifyJournal(raw){
 // Single trusted writer, private operator-owned directory. No external checkpoint yet.
 export async function openAuditJournal(path){
   if(!isAbsolute(path)) throw new Error('Absolute audit path required');
-  const file=await open(path,constants.O_CREAT|constants.O_RDWR|constants.O_APPEND|(constants.O_NOFOLLOW||0),0o600);
-  let state;
+  path=join(await realpath(dirname(path)),basename(path));
+  const lockPath=path+'.writer.lock';
+  // Fail closed after a crash: only an operator may remove a verified stale lock.
+  const lock=await open(lockPath,'wx',0o600);
+  let file, state;
+  async function release(){
+    await lock.close();
+    await unlink(lockPath);
+  }
   try {
+    await lock.writeFile(String(process.pid)+'\n');
+    await lock.sync();
+    file=await open(path,constants.O_CREAT|constants.O_RDWR|constants.O_APPEND|(constants.O_NOFOLLOW||0),0o600);
     const stat=await file.stat();
-    if(!stat.isFile() || (process.platform!=='win32' && (stat.mode&0o077))) throw new Error('Private audit file required');
+    if(!stat.isFile() || stat.nlink!==1 || (process.platform!=='win32' && (stat.mode&0o077))) throw new Error('Private audit file required');
     state=verifyJournal(await file.readFile('utf8'));
-  } catch(e){await file.close();throw e;}
+  } catch(e){try{if(file) await file.close();}finally{await release();}throw e;}
   let queue=Promise.resolve(), closed=false, failed=false;
   return Object.freeze({
     append(event){
@@ -48,6 +58,6 @@ export async function openAuditJournal(path){
       queue=work.catch(()=>{});
       return work;
     },
-    async close(){if(!closed){closed=true;await queue;await file.close();}}
+    async close(){if(!closed){closed=true;await queue;try{await file.close();}finally{await release();}}}
   });
 }
