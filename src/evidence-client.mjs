@@ -37,6 +37,7 @@ export async function connectEvidence({ executable, python, database, server }) 
     return Object.freeze({
       tools: Object.freeze([...seen]),
       get disconnected() { return disconnected; },
+      get pid() { return transport.pid; },
       async call(name, args = {}) {
         if (!allowed.includes(name)) throw new Error('Forbidden evidence tool');
         return client.callTool({name, arguments:args});
