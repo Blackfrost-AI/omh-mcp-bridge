@@ -20,6 +20,8 @@ export async function connectAuthorizedEvidence(options, {authorize, audit} = {}
   let closed = false;
   return Object.freeze({
     tools: bridge.tools,
+    get pid() { return bridge.pid; },
+    get disconnected() { return bridge.disconnected; },
     async call(name, args = {}) {
       if (closed) throw new Error('Bridge closed');
       const id = randomUUID();
