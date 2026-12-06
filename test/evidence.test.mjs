@@ -48,6 +48,21 @@ with sqlite3.connect(sys.argv[1]) as c:
       assert.ok(events.every(e=>!Object.hasOwn(e,'arguments')));
     } finally {await authorized.close();}
     await assert.rejects(authorized.call('omjb_status'),/closed/);
+    const recoveryEvents=[];
+    const recovering=await connectAuthorizedEvidence(options,{authorize:()=>true,audit:e=>recoveryEvents.push(e)});
+    try {
+      const pid=recovering.pid;
+      assert.ok(Number.isInteger(pid)&&pid>0&&pid!==process.pid);
+      process.kill(pid,'SIGKILL');
+      const deadline=Date.now()+10000;
+      while(!recovering.disconnected && Date.now()<deadline) await new Promise(r=>setTimeout(r,25));
+      assert.equal(recovering.disconnected,true);
+      const replies=await Promise.all([recovering.call('omjb_status'),recovering.call('omjb_status')]);
+      assert.ok(replies.every(r=>r.isError===false));
+      assert.notEqual(recovering.pid,pid);
+      assert.equal(recoveryEvents.filter(e=>e.phase==='completed').length,2);
+    } finally {await recovering.close();}
+    await assert.rejects(recovering.call('omjb_status'),/closed/);
     await assert.rejects(connectAuthorizedEvidence(options),/required/);
     assert.deepEqual(await readFile(database),before);
     assert.equal(execFileSync(python,['-c','import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])',database],{encoding:'utf8'}).trim(),'ok');
