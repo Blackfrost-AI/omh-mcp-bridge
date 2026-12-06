@@ -1,0 +1,16 @@
+{
+  "name": "omh-mcp-bridge",
+  "version": "0.0.1",
+  "private": true,
+  "type": "module",
+  "exports": "./src/evidence-client.mjs",
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0"
+  },
+  "scripts": {
+    "check": "node --check src/evidence-client.mjs"
+  }
+}
