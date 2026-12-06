@@ -4,7 +4,19 @@ import { connectEvidence } from './evidence-client.mjs';
 // Trusted host callbacks only. Never expose these callbacks to model input.
 export async function connectAuthorizedEvidence(options, {authorize, audit} = {}) {
   if (typeof authorize !== 'function' || typeof audit !== 'function') throw new Error('Authorization and audit required');
-  const bridge = await connectEvidence(options);
+  const config = Object.freeze({...options});
+  let bridge = await connectEvidence(config);
+  let reconnecting;
+  async function ready() {
+    if (closed) throw new Error('Bridge closed');
+    if (!bridge.disconnected) return bridge;
+    if (!reconnecting) reconnecting = connectEvidence(config).then(async next => {
+      if (closed) { await next.close(); throw new Error('Bridge closed'); }
+      bridge = next;
+      return next;
+    }).finally(() => { reconnecting = undefined; });
+    return reconnecting;
+  }
   let closed = false;
   return Object.freeze({
     tools: bridge.tools,
@@ -24,11 +36,11 @@ export async function connectAuthorizedEvidence(options, {authorize, audit} = {}
       await record(permitted ? 'permitted' : 'denied');
       if (!permitted || closed) throw new Error('Evidence call denied');
       let result;
-      try { result = await bridge.call(name,snapshot); }
+      try { const active = await ready(); if (closed) throw new Error('Bridge closed'); result = await active.call(name,snapshot); }
       catch (error) { await record('transport_error'); throw error; }
       await record(result.isError ? 'tool_error' : 'completed');
       return result;
     },
-    async close() { if (!closed) { closed=true; await bridge.close(); } }
+    async close() { if (!closed) { closed=true; await bridge.close(); if (reconnecting) await reconnecting.catch(()=>{}); } }
   });
 }
