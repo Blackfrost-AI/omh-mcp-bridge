@@ -1,0 +1,10 @@
+name: Native Swift transport
+on: [push, pull_request]
+jobs:
+  swift:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: swift build --package-path mobile/ios
+      - working-directory: mobile/ios
+        run: xcodebuild -scheme OMHMCP -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
