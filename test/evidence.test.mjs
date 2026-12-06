@@ -6,6 +6,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { connectAuthorizedEvidence } from '../src/authorized-evidence.mjs';
+import {connectDesktopBridge} from '../src/desktop-bridge.mjs';
+import {verifyJournal} from '../src/audit-journal.mjs';
 import { connectEvidence } from '../src/evidence-client.mjs';
 
 test('real MCP stdio, five tools, argument rejection, restart and immutable evidence', async () => {
@@ -64,6 +66,18 @@ with sqlite3.connect(sys.argv[1]) as c:
     } finally {await recovering.close();}
     await assert.rejects(recovering.call('omjb_status'),/closed/);
     await assert.rejects(connectAuthorizedEvidence(options),/required/);
+    await assert.rejects(connectDesktopBridge(options,{authorize:()=>true,auditPath:database}),/overlaps evidence/);
+    const auditPath=join(dir,'audit.jsonl');
+    for(let i=0;i<2;i++){
+      const desktop=await connectDesktopBridge(options,{authorize:({tool})=>tool==='omjb_status',auditPath});
+      try{
+        await assert.rejects(desktop.call('omjb_list_runs'),/denied/);
+        assert.equal((await desktop.call('omjb_status')).isError,false);
+      }finally{await desktop.close();}
+    }
+    const raw=await readFile(auditPath,'utf8');
+    assert.equal(verifyJournal(raw).count,10);
+    assert.deepEqual(raw.trim().split('\n').map(l=>JSON.parse(l).event.phase),Array(2).fill(['attempted','denied','attempted','permitted','completed']).flat());
     assert.deepEqual(await readFile(database),before);
     assert.equal(execFileSync(python,['-c','import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])',database],{encoding:'utf8'}).trim(),'ok');
   } finally {await rm(dir,{recursive:true,force:true});}
