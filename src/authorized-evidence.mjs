@@ -28,9 +28,13 @@ export async function connectAuthorizedEvidence(options, {authorize, audit} = {}
       const known = bridge.tools.includes(name);
       const tool = known ? name : 'unknown';
       const record = (phase) => audit(Object.freeze({id,tool,phase,at:new Date().toISOString()}));
-      await record('attempted');
-      // Snapshot before authorization so callers cannot mutate approved arguments.
+      // Capture arguments synchronously before any host callback can yield.
       const snapshot = structuredClone(args);
+      await record('attempted');
+      if (!snapshot || Object.getPrototypeOf(snapshot) !== Object.prototype || Object.values(snapshot).some(v => !Number.isSafeInteger(v))) {
+        await record('denied');
+        throw new Error('Invalid evidence arguments');
+      }
       Object.freeze(snapshot);
       let permitted = false;
       try { permitted = known && (await authorize(Object.freeze({tool,arguments:snapshot}))) === true; }
