@@ -68,3 +68,8 @@ with sqlite3.connect(sys.argv[1]) as c:
     assert.equal(execFileSync(python,['-c','import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])',database],{encoding:'utf8'}).trim(),'ok');
   } finally {await rm(dir,{recursive:true,force:true});}
 });
+
+// Public package entry must never expose the unguarded connector.
+const publicAPI = await import('omh-mcp-bridge');
+assert.equal(typeof publicAPI.connectAuthorizedEvidence, 'function');
+assert.equal(publicAPI.connectEvidence, undefined);
