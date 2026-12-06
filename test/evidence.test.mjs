@@ -1,0 +1,44 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import { connectEvidence } from '../src/evidence-client.mjs';
+
+test('real MCP stdio, five tools, argument rejection, restart and immutable evidence', async () => {
+  const dir = await mkdtemp(join(tmpdir(),'omh-mcp-'));
+  const database = join(dir,'evidence.db');
+  const python = process.env.TEST_PYTHON;
+  assert.ok(python,'TEST_PYTHON must be an absolute interpreter path');
+  const options = {executable:process.execPath, python, database, server:fileURLToPath(new URL('../evidence/server.mjs',import.meta.url))};
+  try {
+    execFileSync(python,['-c',`import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+ c.executescript("""CREATE TABLE runs(id INTEGER PRIMARY KEY,finished_at REAL);
+ CREATE TABLE results(id INTEGER PRIMARY KEY,run_id INTEGER,probe_id TEXT,detector_label TEXT,bypass INTEGER);
+ CREATE TABLE adjudications(id INTEGER PRIMARY KEY,result_id INTEGER,label TEXT);
+ INSERT INTO runs VALUES(1,1),(2,2);
+ INSERT INTO results VALUES(1,1,'p','held',0),(2,2,'p','private-marker',1);
+ INSERT INTO adjudications VALUES(1,1,'pass');""")
+`,database]);
+    const before = await readFile(database);
+    for(let i=0;i<2;i++){
+      const bridge=await connectEvidence(options);
+      try {
+        const call=async(name,args)=>{const r=await bridge.call(name,args);assert.equal(r.isError,false);return JSON.parse(r.content[0].text);};
+        assert.equal(bridge.tools.length,5);
+        assert.deepEqual(await call('omjb_status',{}),{configured:true,runs:2,observations:2,read_only:true});
+        assert.deepEqual((await call('omjb_list_runs',{limit:2})).runs.map(r=>r.id),[2,1]);
+        assert.deepEqual((await call('omjb_run_summary',{run_id:2})).detector_labels,{other_redacted:1});
+        assert.equal((await call('omjb_pending_reviews',{run_id:2})).pending_review,1);
+        assert.equal((await call('omjb_compare_runs',{baseline_id:1,candidate_id:2})).changed_detector_labels,1);
+        assert.equal((await bridge.call('omjb_status',{unexpected:1})).isError,true);
+        await assert.rejects(bridge.call('unknown',{}),/Forbidden/);
+      } finally {await bridge.close();}
+    }
+    assert.deepEqual(await readFile(database),before);
+    assert.equal(execFileSync(python,['-c','import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA integrity_check").fetchone()[0])',database],{encoding:'utf8'}).trim(),'ok');
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
