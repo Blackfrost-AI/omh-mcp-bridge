@@ -3,7 +3,7 @@
   "version": "0.0.1",
   "private": true,
   "type": "module",
-  "exports": "./src/evidence-client.mjs",
+  "exports": "./src/authorized-evidence.mjs",
   "engines": {
     "node": ">=22"
   },
@@ -11,6 +11,6 @@
     "@modelcontextprotocol/sdk": "^1.29.0"
   },
   "scripts": {
-    "check": "node --check src/evidence-client.mjs"
+    "check": "node --check src/evidence-client.mjs && node --check src/authorized-evidence.mjs && node --check src/https-transport.mjs"
   }
 }
