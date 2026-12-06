@@ -17,6 +17,8 @@ export async function connectEvidence({ executable, python, database, server }) 
     stderr:'pipe'
   });
   transport.stderr?.resume();
+  let disconnected = false;
+  client.onclose = () => { disconnected = true; };
   try {
     await client.connect(transport);
     if (client.getServerVersion()?.name !== 'openmind-jailbreak-lab-evidence') throw new Error('Unexpected server identity');
@@ -34,6 +36,7 @@ export async function connectEvidence({ executable, python, database, server }) 
     if (seen.size !== allowed.length) throw new Error('Incomplete evidence tools');
     return Object.freeze({
       tools: Object.freeze([...seen]),
+      get disconnected() { return disconnected; },
       async call(name, args = {}) {
         if (!allowed.includes(name)) throw new Error('Forbidden evidence tool');
         return client.callTool({name, arguments:args});
