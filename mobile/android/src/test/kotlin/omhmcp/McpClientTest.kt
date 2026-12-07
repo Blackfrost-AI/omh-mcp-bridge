@@ -176,4 +176,25 @@ class McpClientTest {
         assertEquals(1, tools.size)
         assertEquals("sse-tool", tools[0].getString("name"))
     }
+
+    @Test
+    fun server500RaisesHttpStatusError() {
+        val t = ScriptedTransport()
+        enqueueInit(t, "s")
+        t.enqueue(Canned.Raw(500, body = "upstream exploded"))
+        val client = McpClient(t)
+        client.initialize()
+        val e = assertFailsWith<HttpStatusError> { client.callTool("echo", JSONObject()) }
+        assertEquals(500, e.status)
+    }
+
+    @Test
+    fun malformed200BodyRaisesInvalidResponse() {
+        val t = ScriptedTransport()
+        enqueueInit(t, "s")
+        t.enqueue(Canned.Raw(200, body = "this is not json"))
+        val client = McpClient(t)
+        client.initialize()
+        assertFailsWith<InvalidResponseError> { client.callTool("echo", JSONObject()) }
+    }
 }
