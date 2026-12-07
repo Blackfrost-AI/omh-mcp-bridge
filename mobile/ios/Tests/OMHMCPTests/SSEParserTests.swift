@@ -31,6 +31,18 @@ final class SSEParserTests: XCTestCase {
         XCTAssertTrue(result[1].contains("second"))
     }
 
+    func testCRLFSeparatesMultipleEvents() {
+        let input = "data: {\"first\":1}\r\n\r\ndata: {\"second\":2}\r\n\r\n"
+        let result = SSEParser.parse(input)
+        XCTAssertEqual(result, ["{\"first\":1}", "{\"second\":2}"])
+    }
+
+    func testBareCRSeparatesMultipleEvents() {
+        let input = "data: {\"first\":1}\r\rdata: {\"second\":2}\r\r"
+        let result = SSEParser.parse(input)
+        XCTAssertEqual(result, ["{\"first\":1}", "{\"second\":2}"])
+    }
+
     func testEventAndIdFieldsIgnored() {
         let input = "event: message\nid: 42\nretry: 1000\ndata: {\"final\":true}\n\n"
         let result = SSEParser.parse(input)

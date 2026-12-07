@@ -17,10 +17,12 @@ run() {
   echo "=== $name ==="
   local out rc
   out=$("$@" 2>&1); rc=$?
-  echo "$out" | tail -6
   if [ $rc -eq 0 ]; then
+    echo "$out" | tail -6
     PASS=$((PASS+1)); echo "PASS: $name"
   else
+    # Full output on failure so diagnostics (e.g. lockfile drift diff) are visible.
+    echo "$out"
     FAIL=$((FAIL+1)); FAILED_ITEMS+=("$name"); echo "FAIL: $name (exit $rc)"
   fi
 }
@@ -39,7 +41,36 @@ run "npm test (JS suite)" env TEST_PYTHON="$TEST_PYTHON" npm test
 
 # 3. Lockfile integrity: committed AND matches a fresh --package-lock-only regen
 run "package-lock.json committed" git ls-files --error-unmatch package-lock.json
-run "package-lock.json current" bash -c 'before=$(git show HEAD:package-lock.json | shasum -a 256 | cut -d" " -f1); npm install --package-lock-only --ignore-scripts --no-audit --no-fund >/dev/null 2>&1; after=$(shasum -a 256 package-lock.json | cut -d" " -f1); git checkout -- package-lock.json; if [ "$before" = "$after" ]; then echo "lock matches package.json (current)"; else echo "DRIFT: committed lock is stale vs package.json"; exit 1; fi'
+# Regenerate in a temp directory: never mutate the caller's working-tree lock.
+# Verify the working-tree lock against the working-tree package.json.
+run "package-lock.json current" bash -c '
+  set -u
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/omh-lock-check.XXXXXX") || { echo "mktemp failed"; exit 1; }
+  trap "rm -rf \"$tmp\"" EXIT
+  cp package.json package-lock.json "$tmp/" || { echo "failed to stage lockfile inputs"; exit 1; }
+  (cd "$tmp" && npm install --package-lock-only --ignore-scripts --no-audit --no-fund >npm-install.log 2>&1)
+  npm_rc=$?
+  if [ "$npm_rc" -ne 0 ]; then
+    echo "npm install --package-lock-only failed with exit $npm_rc"
+    cat "$tmp/npm-install.log"
+    exit 1
+  fi
+  if diff -u package-lock.json "$tmp/package-lock.json" >"$tmp/lock.diff"; then
+    echo "lock matches package.json (current)"
+  else
+    diff_rc=$?
+    if [ "$diff_rc" -gt 1 ]; then
+      echo "diff failed with exit $diff_rc"
+      cat "$tmp/lock.diff"
+      exit "$diff_rc"
+    fi
+    echo "DRIFT: package-lock.json is not current for package.json"
+    echo "--- package-lock.json (working tree)"
+    echo "+++ fresh npm --package-lock-only output"
+    cat "$tmp/lock.diff"
+    exit 1
+  fi
+'
 
 # 4. Swift library build
 run "swift build (iOS lib)" swift build --package-path mobile/ios

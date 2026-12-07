@@ -11,26 +11,31 @@ const { pki } = forge;
 const childPath = fileURLToPath(new URL('./https-integration.child.mjs', import.meta.url));
 const TEST_TOKEN = 'integration-test-token-abc123';
 
-function generateCerts(dir) {
-  // CA
-  const caKeys = pki.rsa.generateKeyPair({ bits: 2048 });
+// Self-signed CA. Node 26 requires an explicit issuer on the CA and
+// SHA-256 signatures; forge defaults to an empty issuer and SHA-1.
+function createCA(commonName) {
+  const keys = pki.rsa.generateKeyPair({ bits: 2048 });
   const ca = pki.createCertificate();
-  ca.publicKey = caKeys.publicKey;
+  ca.publicKey = keys.publicKey;
   ca.serialNumber = '01';
   ca.validity.notBefore = new Date(Date.now() - 86400000);
   ca.validity.notAfter = new Date(Date.now() + 86400000 * 365);
-  ca.setSubject([{ name: 'commonName', value: 'OMH Test CA' }]);
+  ca.setSubject([{ name: 'commonName', value: commonName }]);
+  ca.setIssuer(ca.subject.attributes);
   ca.setExtensions([
     { name: 'basicConstraints', cA: true },
     { name: 'keyUsage', digitalSignature: true, keyCertSign: true, cRLSign: true }
   ]);
-  ca.sign(caKeys.privateKey);
+  ca.sign(keys.privateKey, forge.md.sha256.create());
+  return { ca, keys };
+}
 
-  // Leaf signed by CA
-  const leafKeys = pki.rsa.generateKeyPair({ bits: 2048 });
+// Server certificate signed by the given CA, valid for 127.0.0.1 and localhost.
+function issueLeaf(ca, caKeys, serial) {
+  const keys = pki.rsa.generateKeyPair({ bits: 2048 });
   const leaf = pki.createCertificate();
-  leaf.publicKey = leafKeys.publicKey;
-  leaf.serialNumber = '02';
+  leaf.publicKey = keys.publicKey;
+  leaf.serialNumber = serial;
   leaf.validity.notBefore = new Date(Date.now() - 86400000);
   leaf.validity.notAfter = new Date(Date.now() + 86400000);
   leaf.setSubject([{ name: 'commonName', value: 'localhost' }]);
@@ -44,29 +49,51 @@ function generateCerts(dir) {
       { type: 7, ip: '127.0.0.1' }
     ] }
   ]);
-  leaf.sign(caKeys.privateKey);
+  leaf.sign(caKeys.privateKey, forge.md.sha256.create());
+  return {
+    keyPem: pki.privateKeyToPem(keys.privateKey),
+    certPem: pki.certificateToPem(leaf)
+  };
+}
+
+function generateCerts() {
+  const trusted = createCA('OMH Test CA');
+  const leaf = issueLeaf(trusted.ca, trusted.keys, '02');
+
+  // Second, independent CA used by the negative TLS case. Its certificate is
+  // well formed (issuer set, SHA-256, correct SANs); it must fail only because
+  // the child does not trust this CA.
+  const rogue = createCA('OMH Rogue Test CA');
+  const rogueLeaf = issueLeaf(rogue.ca, rogue.keys, '03');
 
   return {
-    caPem: pki.certificateToPem(ca),
-    keyPem: pki.privateKeyToPem(leafKeys.privateKey),
-    certPem: pki.certificateToPem(leaf)
+    caPem: pki.certificateToPem(trusted.ca),
+    keyPem: leaf.keyPem,
+    certPem: leaf.certPem,
+    rogueKeyPem: rogueLeaf.keyPem,
+    rogueCertPem: rogueLeaf.certPem
   };
 }
 
 test('real-TLS HTTPS integration with SDK server, auth, cancel, redirect, session expiry', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'omh-https-'));
   try {
-    const { caPem, keyPem, certPem } = generateCerts(dir);
+    const { caPem, keyPem, certPem, rogueKeyPem, rogueCertPem } = generateCerts();
     await writeFile(join(dir, 'ca.pem'), caPem);
     await writeFile(join(dir, 'server.key'), keyPem);
     await writeFile(join(dir, 'server.crt'), certPem);
+    await writeFile(join(dir, 'rogue.key'), rogueKeyPem);
+    await writeFile(join(dir, 'rogue.crt'), rogueCertPem);
+
+    // Trust the generated CA through NODE_EXTRA_CA_CERTS and leave certificate
+    // verification enabled. Explicitly drop any ambient NODE_TLS_REJECT_UNAUTHORIZED
+    // so the negative case actually proves trust is being enforced.
+    const childEnv = { ...process.env, NODE_EXTRA_CA_CERTS: join(dir, 'ca.pem') };
+    delete childEnv.NODE_TLS_REJECT_UNAUTHORIZED;
 
     const result = await new Promise((resolve, reject) => {
       const child = execFile(process.execPath, [childPath, dir, TEST_TOKEN], {
-        // NODE_EXTRA_CA_CERTS doesn't work with Node 26 undici/fetch.
-        // For integration tests with self-signed certs where we control both sides,
-        // skip cert verification — we're testing MCP protocol behavior, not Node's TLS stack.
-        env: { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: '0' },
+        env: childEnv,
         timeout: 45000,
         maxBuffer: 1024 * 1024
       }, (err, stdout, stderr) => {
@@ -85,7 +112,15 @@ test('real-TLS HTTPS integration with SDK server, auth, cancel, redirect, sessio
     console.log('[summary]', JSON.stringify(summary, null, 2));
 
     assert.ok(summary.allPass, `some cases failed: ${summary.results.filter(r => !r.pass).map(r => r.name).join(', ')}`);
-    assert.ok(summary.total >= 6, `expected >=6 cases, got ${summary.total}`);
+    assert.ok(summary.total >= 7, `expected >=7 cases, got ${summary.total}`);
+
+    const abortCase = summary.results.find(r => r.name === 'abort-slow');
+    assert.ok(abortCase?.pass, 'abort-slow must verify client timing and server cancellation');
+    assert.match(abortCase.detail, /serverCancelledSeen=true/);
+
+    const rogueCase = summary.results.find(r => r.name === 'untrusted-cert-rejected');
+    assert.ok(rogueCase?.pass, 'untrusted-cert-rejected must reject the rogue CA');
+    assert.match(rogueCase.detail, /UNABLE_TO_VERIFY_LEAF_SIGNATURE|UNABLE_TO_GET_ISSUER_CERT_LOCALLY|CERT_UNTRUSTED|SELF_SIGNED_CERT_IN_CHAIN|DEPTH_ZERO_SELF_SIGNED_CERT/);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

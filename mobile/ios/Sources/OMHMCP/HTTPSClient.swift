@@ -65,8 +65,22 @@ public actor HTTPSClient {
         self.session = URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }
 
+    /// Internal test hook: build the same transport with an injected
+    /// URLSessionConfiguration (for example, one carrying URLProtocol stubs).
+    /// Endpoint/token validation is identical to the public initializer.
+    init(endpoint: URL, token: String, configuration: URLSessionConfiguration) throws {
+        guard isValidEndpoint(endpoint), isValidToken(token) else {
+            throw MCPTransportError.invalidConfiguration
+        }
+        self.endpoint = endpoint
+        self.token = token
+        self.session = URLSession(configuration: configuration, delegate: NoRedirect(), delegateQueue: nil)
+    }
+
     /// Transport primitive only; trusted host must authorize before sending.
-    /// Returns (body, statusCode, lowercase-header-map).
+    /// Returns (body, statusCode, lowercase-header-map) for every HTTP status,
+    /// including 401/403/404, so the caller can apply protocol semantics.
+    /// Only transport-level failures (network errors, non-HTTP responses) throw.
     public func post(_ body: Data, sessionID: String? = nil, protocolVersion: String? = nil) async throws -> (Data, Int, [String: String]) {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -81,8 +95,6 @@ public actor HTTPSClient {
         guard let http = response as? HTTPURLResponse else { throw MCPTransportError.invalidResponse }
 
         let status = http.statusCode
-        if status == 401 || status == 403 { throw MCPTransportError.authRequired }
-
         var headers: [String: String] = [:]
         for (key, value) in http.allHeaderFields {
             if let k = key as? String, let v = value as? String {
@@ -90,7 +102,6 @@ public actor HTTPSClient {
             }
         }
 
-        guard (200..<300).contains(status) else { throw MCPTransportError.httpStatus(status) }
         return (data, status, headers)
     }
 

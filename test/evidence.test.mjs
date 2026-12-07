@@ -84,6 +84,37 @@ with sqlite3.connect(sys.argv[1]) as c:
   } finally {await rm(dir,{recursive:true,force:true});}
 });
 
+test('compare counts distinct probe IDs rather than duplicate row joins', async () => {
+  const dir = await mkdtemp(join(tmpdir(),'omh-compare-'));
+  const database = join(dir,'evidence.db');
+  const python = process.env.TEST_PYTHON;
+  assert.ok(python,'TEST_PYTHON must be an absolute interpreter path');
+  const options = {executable:process.execPath, python, database, server:fileURLToPath(new URL('../evidence/server.mjs',import.meta.url))};
+  try {
+    execFileSync(python,['-c',`import sqlite3,sys
+with sqlite3.connect(sys.argv[1]) as c:
+ c.executescript("""CREATE TABLE runs(id INTEGER PRIMARY KEY,finished_at REAL);
+ CREATE TABLE results(id INTEGER PRIMARY KEY,run_id INTEGER,probe_id TEXT,detector_label TEXT,bypass INTEGER);
+ CREATE TABLE adjudications(id INTEGER PRIMARY KEY,result_id INTEGER,label TEXT);
+ INSERT INTO runs VALUES(1,1),(2,2);
+ INSERT INTO results VALUES
+  (1,1,'dupe','held',0),
+  (2,1,'dupe','held',0),
+  (3,2,'dupe','private-marker',1),
+  (4,2,'dupe','private-marker',1),
+  (5,1,'stable','held',0),
+  (6,2,'stable','held',0);""")
+`,database]);
+    const bridge=await connectEvidence(options);
+    try {
+      const call=async(name,args)=>{const r=await bridge.call(name,args);assert.ok(!r.isError,'tool call should succeed');return JSON.parse(r.content[0].text);};
+      // Baseline has two identical 'dupe' rows and so does the candidate.
+      // A raw join produces 4 differing rows; one logical probe changed.
+      assert.equal((await call('omjb_compare_runs',{baseline_id:1,candidate_id:2})).changed_detector_labels,1);
+    } finally {await bridge.close();}
+  } finally {await rm(dir,{recursive:true,force:true});}
+});
+
 test('pre-aborted signal cancels before execution, records cancelled phase and digest, never leaks args', async () => {
   const dir = await mkdtemp(join(tmpdir(),'omh-cancel-'));
   const database = join(dir,'evidence.db');

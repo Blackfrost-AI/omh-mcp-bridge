@@ -15,7 +15,14 @@ public enum SSEParser {
         var results: [String] = []
         var currentDataLines: [String] = []
 
-        for line in text.components(separatedBy: "\n") {
+        // SSE allows LF, CRLF, and bare CR line endings. Normalize first so
+        // CRLF does not leave a trailing "\r" on each line and bare CR still
+        // acts as an event boundary.
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+
+        for line in normalized.components(separatedBy: "\n") {
             // Empty line = end of event block
             if line.isEmpty {
                 if !currentDataLines.isEmpty {
@@ -32,6 +39,11 @@ public enum SSEParser {
                 // Strip single leading space if present (per SSE spec)
                 let trimmed = value.hasPrefix(" ") ? String(value.dropFirst()) : value
                 currentDataLines.append(trimmed)
+                continue
+            }
+            // A bare "data" field is an empty data line per the SSE spec.
+            if line == "data" {
+                currentDataLines.append("")
                 continue
             }
             // event:, id:, retry: — ignore for our purposes

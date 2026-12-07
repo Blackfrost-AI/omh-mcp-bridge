@@ -13,9 +13,11 @@ final class ScriptedTransport: MCPSending, @unchecked Sendable {
     var responses: [MockResponse] = []
     var callIndex = 0
     var sentBodies: [Data] = []
+    var sentSessionIDs: [String?] = []
 
     func post(_ body: Data, sessionID: String?, protocolVersion: String?) async throws -> (Data, Int, [String: String]) {
         sentBodies.append(body)
+        sentSessionIDs.append(sessionID)
         guard callIndex < responses.count else {
             throw MCPTransportError.invalidResponse
         }
@@ -70,6 +72,41 @@ final class MCPClientTests: XCTestCase {
         XCTAssertEqual(transport.sentBodies.count, 3)
     }
 
+    func testListToolsConsumesSDKStyleSSEResponse() async throws {
+        // A Streamable HTTP SDK server answers POSTs with text/event-stream,
+        // including parameters such as charset and CRLF line endings.
+        let initJSON = String(data: makeJSON([
+            "jsonrpc": "2.0", "id": 1,
+            "result": ["protocolVersion": "2025-06-18"]
+        ]), encoding: .utf8)!
+        let initSSE = "event: message\r\ndata: \(initJSON)\r\n\r\n"
+
+        let toolsJSON = String(data: makeJSON([
+            "jsonrpc": "2.0", "id": 2,
+            "result": ["tools": [["name": "sse-tool", "description": "from SSE"]]]
+        ]), encoding: .utf8)!
+        let toolsSSE = "event: message\r\ndata: \(toolsJSON)\r\n\r\n"
+
+        let transport = ScriptedTransport()
+        transport.responses.append(MockResponse(
+            body: Data(initSSE.utf8), status: 200,
+            headers: ["Content-Type": "text/event-stream; charset=utf-8", "Mcp-Session-Id": "sse-sess"]
+        ))
+        transport.responses.append(MockResponse(body: Data("{}".utf8), status: 200, headers: [:]))
+        transport.responses.append(MockResponse(
+            body: Data(toolsSSE.utf8), status: 200,
+            headers: ["Content-Type": "text/event-stream; charset=utf-8"]
+        ))
+
+        let client = MCPClient(transport: transport)
+        try await client.initialize()
+        let tools = try await client.listTools()
+
+        XCTAssertEqual(tools.count, 1)
+        XCTAssertEqual(tools.first?["name"] as? String, "sse-tool")
+        XCTAssertEqual(transport.sentSessionIDs[2], "sse-sess")
+    }
+
     func testListToolsPaginatesNextCursor() async throws {
         let transport = ScriptedTransport()
         transport.responses.append(MockResponse(
@@ -114,17 +151,33 @@ final class MCPClientTests: XCTestCase {
         ))
         transport.responses.append(MockResponse(body: Data("{}".utf8), status: 200, headers: [:]))
         transport.responses.append(MockResponse(body: Data("{}".utf8), status: 404, headers: [:]))
+        // Fresh initialize after the stale session is dropped.
+        transport.responses.append(MockResponse(
+            body: makeJSON(["jsonrpc": "2.0", "id": 3, "result": ["protocolVersion": "2025-06-18"]]),
+            status: 200, headers: ["mcp-session-id": "new-sess"]
+        ))
+        transport.responses.append(MockResponse(body: Data("{}".utf8), status: 200, headers: [:]))
+        transport.responses.append(MockResponse(
+            body: makeJSON(["jsonrpc": "2.0", "id": 3, "result": ["tools": [["name": "tool-after-retry", "description": "ok"]]]]),
+            status: 200, headers: [:]
+        ))
 
         let client = MCPClient(transport: transport)
         try await client.initialize()
-        do {
-            _ = try await client.listTools()
-            XCTFail("Should have thrown on 404")
-        } catch let e as MCPClientError {
-            if case .protocolError(let msg) = e {
-                XCTAssertTrue(msg.contains("404") || msg.contains("Session"))
-            } else { XCTFail("Wrong error: \(e)") }
-        }
+        let tools = try await client.listTools()
+
+        XCTAssertEqual(tools.count, 1)
+        XCTAssertEqual(tools.first?["name"] as? String, "tool-after-retry")
+
+        // init, initialized, tools/list(404), init, initialized, tools/list(retry)
+        XCTAssertEqual(transport.sentBodies.count, 6)
+        XCTAssertEqual(transport.sentSessionIDs[2], "old-sess")
+        XCTAssertNil(transport.sentSessionIDs[3], "Fresh initialize must not reuse stale session")
+        XCTAssertEqual(transport.sentSessionIDs[5], "new-sess", "Retry must carry the new session")
+
+        let retried = try JSONSerialization.jsonObject(with: transport.sentBodies[5]) as! [String: Any]
+        XCTAssertEqual(retried["method"] as? String, "tools/list")
+        XCTAssertEqual(retried["id"] as? Int, 2, "Retry must re-send the original request body")
     }
 
     func testNotInitializedThrows() async throws {

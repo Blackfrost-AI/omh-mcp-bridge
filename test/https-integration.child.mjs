@@ -183,10 +183,16 @@ try {
     report('abort-slow', false, 'tool completed instead of aborting');
   } catch (e) {
     const elapsed = Date.now() - start;
-    // Give server a moment to process the cancellation
-    await new Promise(r => setTimeout(r, 300));
-    report('abort-slow', elapsed < 2500,
-      `aborted in ${elapsed}ms, serverCancelledSeen=${serverCancelledSeen}`);
+    // Wait (bounded) for the server's abort notification to be observed. A fixed
+    // sleep can race the notification; the case must prove both client timing
+    // and that the server actually saw the cancellation.
+    const waitStart = Date.now();
+    while (!serverCancelledSeen && Date.now() - waitStart < 2000) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    const serverObserved = serverCancelledSeen;
+    report('abort-slow', elapsed < 2500 && serverObserved,
+      `aborted in ${elapsed}ms, serverCancelledSeen=${serverObserved}`);
   }
   await client.close().catch(() => {});
 } catch (e) {
@@ -244,6 +250,51 @@ try {
     `offOrigin=${threw}, wrongPath=${pathThrew2}`);
 } catch (e) {
   report('pinned-fetch-rejects-foreign', false, e.message?.slice(0, 60));
+}
+
+// Case 7: A certificate from a CA not in NODE_EXTRA_CA_CERTS must be rejected.
+// The rogue cert is otherwise well formed (valid issuer, SHA-256, correct SANs),
+// so failure here proves TLS chain validation is active, not that the cert is bad.
+let rogueServer;
+try {
+  const rogueKey = readFileSync(`${tmpdir}/rogue.key`);
+  const rogueCert = readFileSync(`${tmpdir}/rogue.crt`);
+  rogueServer = https.createServer({ key: rogueKey, cert: rogueCert }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise((resolve, reject) => {
+    rogueServer.once('error', reject);
+    rogueServer.listen(0, '127.0.0.1', resolve);
+  });
+  const rogueUrl = `https://127.0.0.1:${rogueServer.address().port}/`;
+  let connected = false;
+  let rejectionCode = null;
+  try {
+    const res = await fetch(rogueUrl, { signal: AbortSignal.timeout(5000) });
+    await res.text();
+    connected = true;
+  } catch (e) {
+    rejectionCode = e.cause?.code || e.code || null;
+  }
+  const trustFailureCodes = new Set([
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+    'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+    'CERT_UNTRUSTED',
+    'SELF_SIGNED_CERT_IN_CHAIN',
+    'DEPTH_ZERO_SELF_SIGNED_CERT'
+  ]);
+  const rejectedForTrust = !connected && trustFailureCodes.has(rejectionCode);
+  report('untrusted-cert-rejected', rejectedForTrust,
+    rejectedForTrust
+      ? `rejected untrusted CA as expected (${rejectionCode})`
+      : `unexpected result: connected=${connected}, code=${rejectionCode ?? 'none'}`);
+} catch (e) {
+  report('untrusted-cert-rejected', false, e.message?.slice(0, 80));
+} finally {
+  if (rogueServer?.listening) {
+    await new Promise(resolve => rogueServer.close(resolve));
+  }
 }
 
 // ── Cleanup + summary ──

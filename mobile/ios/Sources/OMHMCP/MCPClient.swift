@@ -41,6 +41,16 @@ func parseResponse(_ data: Data) throws -> (result: [String: Any]?, error: (code
     return (obj["result"] as? [String: Any], nil)
 }
 
+/// Case-insensitive header lookup. HTTPSClient lowercases keys, but injected
+/// transports may use arbitrary casing (for example "Content-Type").
+func headerValue(_ headers: [String: String], _ name: String) -> String? {
+    let target = name.lowercased()
+    for (key, value) in headers where key.lowercased() == target {
+        return value
+    }
+    return nil
+}
+
 // MARK: - MCP Client
 
 public actor MCPClient {
@@ -49,6 +59,8 @@ public actor MCPClient {
     private var sessionID: String?
     private var protocolVersion: String?
     private var initialized: Bool = false
+    private var clientName: String = "omh-mcp-ios"
+    private var clientVersion: String = "0.1.0"
 
     public init(transport: any MCPSending) {
         self.transport = transport
@@ -60,22 +72,47 @@ public actor MCPClient {
         return id
     }
 
-    private func send(_ data: Data) async throws -> (result: [String: Any]?, error: (code: Int, message: String)?) {
+    private func parseTransportBody(_ body: Data, headers: [String: String]) throws -> (result: [String: Any]?, error: (code: Int, message: String)?) {
+        // Streamable HTTP servers may answer with an SSE stream. Only parse
+        // it as SSE when the response says so; plain JSON keeps the old path.
+        if let contentType = headerValue(headers, "content-type"),
+           contentType.lowercased().contains("text/event-stream") {
+            guard let payload = SSEParser.lastJSONPayload(body) else {
+                throw MCPClientError.protocolError("No JSON-RPC payload in SSE response")
+            }
+            return try parseResponse(payload)
+        }
+        return try parseResponse(body)
+    }
+
+    /// Sends a request and applies MCP status semantics.
+    ///
+    /// A 404 for a request that actually carried a session means the server
+    /// dropped that session. Clear the stale state, re-initialize, and retry
+    /// the original request exactly once. `allowSessionRecovery` is false for
+    /// the initialize request itself and for the single retry so recovery can
+    /// never recurse.
+    private func send(_ data: Data, allowSessionRecovery: Bool = true) async throws -> (result: [String: Any]?, error: (code: Int, message: String)?) {
         try Task.checkCancellation()
         do {
-            let (body, status, headers) = try await transport.post(data, sessionID: sessionID, protocolVersion: protocolVersion)
+            let requestSessionID = sessionID
+            let (body, status, headers) = try await transport.post(data, sessionID: requestSessionID, protocolVersion: protocolVersion)
             if status == 401 || status == 403 { throw MCPClientError.transportError(MCPTransportError.authRequired) }
-            if status == 404 && sessionID != nil {
+            if status == 404 && requestSessionID != nil {
+                guard allowSessionRecovery else {
+                    throw MCPClientError.transportError(MCPTransportError.httpStatus(status))
+                }
                 sessionID = nil
                 protocolVersion = nil
                 initialized = false
-                throw MCPClientError.protocolError("Session expired (404)")
+                try await initialize(clientName: clientName, clientVersion: clientVersion)
+                return try await send(data, allowSessionRecovery: false)
             }
             guard (200..<300).contains(status) else {
                 throw MCPClientError.transportError(MCPTransportError.httpStatus(status))
             }
-            if let sid = headers["mcp-session-id"] { sessionID = sid }
-            return try parseResponse(body)
+            if let sid = headerValue(headers, "mcp-session-id") { sessionID = sid }
+            return try parseTransportBody(body, headers: headers)
         } catch let e as MCPClientError {
             throw e
         } catch is CancellationError {
@@ -94,6 +131,8 @@ public actor MCPClient {
     // MARK: Public API
 
     public func initialize(clientName: String = "omh-mcp-ios", clientVersion: String = "0.1.0") async throws {
+        self.clientName = clientName
+        self.clientVersion = clientVersion
         let id = nextRequestId()
         let params: [String: Any] = [
             "protocolVersion": "2025-06-18",
@@ -101,7 +140,9 @@ public actor MCPClient {
             "clientInfo": ["name": clientName, "version": clientVersion]
         ]
         let data = try makeRequestBody(method: "initialize", id: id, params: params)
-        let (result, error) = try await send(data)
+        // initialize must not enter the 404 recovery path: if a stale session
+        // causes a failure here, recursing would loop forever.
+        let (result, error) = try await send(data, allowSessionRecovery: false)
         if let error { throw MCPClientError.protocolError("RPC error \(error.code): \(error.message)") }
         if let result, let pv = result["protocolVersion"] as? String { protocolVersion = pv }
         try await sendNotification("notifications/initialized")
