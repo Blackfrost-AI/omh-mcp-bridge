@@ -48,11 +48,13 @@ run "swift build (iOS lib)" swift build --package-path mobile/ios
 run "swift test (iOS)" swift test --package-path mobile/ios
 
 if [ "$QUICK" -eq 0 ]; then
-  # 6. xcodebuild iOS Simulator build (slow)
-  run "xcodebuild iOS Simulator" bash -c 'cd mobile/ios && xcodebuild -scheme OMHMCP -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build 2>&1 | tail -3'
+  # 6. xcodebuild iOS Simulator build (slow).
+  # NOTE: no internal `| tail` — that would mask the real exit code (pipefail off
+  # in the subshell). run() captures full output and trims display itself.
+  run "xcodebuild iOS Simulator" bash -c 'cd mobile/ios && xcodebuild -scheme OMHMCP -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build'
 
-  # 7. Android gradle tests (slow)
-  run "gradle test (Android)" bash -c 'cd mobile/android && ./gradlew test 2>&1 | tail -4'
+  # 7. Android gradle tests (slow). Same: no internal pipe, real exit code.
+  run "gradle test (Android)" bash -c 'cd mobile/android && ./gradlew test'
 fi
 
 # 8. Anti-pattern sweeps (must be ABSENT)
