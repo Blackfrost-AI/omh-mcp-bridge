@@ -3,7 +3,9 @@ package omhmcp
 import org.json.JSONObject
 import java.io.File
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 
@@ -89,5 +91,54 @@ class VectorTest {
         // Regular printables and non-ASCII beyond the WS set are fine.
         assertTrue(HttpsTransport.isValidToken("sym!@#$%^&*()"))
         assertTrue(HttpsTransport.isValidToken("unicode-\u2713-token"))
+    }
+
+    @Test
+    fun everyEcmascriptWhitespaceMemberIsRejected() {
+        val members = listOf(
+            0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020,
+            0x00A0, 0x1680,
+            0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+            0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF,
+        )
+        assertEquals(25, members.size, "sanity: exhaustive per test-vectors/tokens.json")
+        for (cp in members) {
+            val s = String(Character.toChars(cp))
+            assertFalse(
+                HttpsTransport.isValidToken(s),
+                "ECMAScript whitespace U+" + Integer.toHexString(cp).uppercase() + " must be rejected"
+            )
+        }
+    }
+
+    @Test
+    fun nonWhitespaceCodepointsAndSurrogatePairsAreAccepted() {
+        // 0x200B ZERO WIDTH SPACE and 0x2060 WORD JOINER are NOT in the
+        // ECMAScript whitespace class -> tokens containing them are valid.
+        val zwsp = String(Character.toChars(0x200B))
+        val wordJoiner = String(Character.toChars(0x2060))
+        assertTrue(HttpsTransport.isValidToken("a" + zwsp + "b"))
+        assertTrue(HttpsTransport.isValidToken("a" + wordJoiner + "b"))
+        // Astral-plane char (U+1F600, a surrogate pair in UTF-16) is a valid scalar.
+        val grinning = String(Character.toChars(0x1F600))
+        assertTrue(HttpsTransport.isValidToken("emoji-" + grinning + "-token"))
+    }
+
+    @Test
+    fun createGluesEndpointAndTokenValidation() {
+        // Valid pair constructs fine (no network access at construction).
+        assertNotNull(HttpsTransport.create("https://example.com/mcp", "tokén123"))
+        // Bad scheme.
+        assertFailsWith<InvalidConfigurationError> {
+            HttpsTransport.create("http://example.com/mcp", "tokén123")
+        }
+        // Token with a space.
+        assertFailsWith<InvalidConfigurationError> {
+            HttpsTransport.create("https://example.com/mcp", "bad token")
+        }
+        // Empty token.
+        assertFailsWith<InvalidConfigurationError> {
+            HttpsTransport.create("https://example.com/mcp", "")
+        }
     }
 }
